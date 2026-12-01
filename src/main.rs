@@ -143,6 +143,11 @@ fn wa_bounds(window: &Window) -> Rect {
     }
 }
 
+fn full_bounds(window: &Window) -> Rect {
+    let (w, h) = content_rect(window);
+    Rect { position: LogicalPosition::new(0.0, 0.0).into(), size: LogicalSize::new(w, h).into() }
+}
+
 fn sidebar_bounds(window: &Window) -> Rect {
     let (_, h) = content_rect(window);
     Rect {
@@ -221,7 +226,20 @@ html,body{margin:0;height:100%;background:var(--bg);font:600 15px -apple-system,
 .a .b{position:absolute;top:-6px;right:-6px;min-width:18px;height:18px;padding:0 4px;box-sizing:border-box;border-radius:9px;background:#e53935;color:#fff;font-size:11px;display:flex;align-items:center;justify-content:center}
 .add{color:var(--act);font-size:26px;font-weight:400}
 .a.z{opacity:.45}.a.z:after{content:'z';position:absolute;right:3px;bottom:0;font-size:10px;opacity:.8}
-</style></head><body><div id="l"></div><script>
+#l{width:64px;box-sizing:border-box}
+#dlg{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;align-items:center;justify-content:center;font-weight:400}
+#dlg.open{display:flex}
+#dlg form{width:340px;max-width:calc(100% - 32px);background:var(--tile);color:var(--fg);border-radius:12px;padding:20px;box-shadow:0 12px 40px rgba(0,0,0,.35);user-select:text;-webkit-user-select:text}
+#dlg h2{margin:0 0 12px;font-size:16px;font-weight:600}
+#dlg p{margin:0 0 16px;font-size:14px;line-height:1.4}
+#dlg input{width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #8696a0;border-radius:8px;background:var(--bg);color:var(--fg);font:15px system-ui;margin-bottom:16px}
+#dlg .row{display:flex;gap:8px;justify-content:flex-end}
+#dlg .row .left{margin-right:auto}
+#dlg button{font:600 14px system-ui;padding:8px 14px;border-radius:8px;border:1px solid #8696a0;background:transparent;color:var(--fg);cursor:pointer}
+#dlg button.main{background:var(--act);border-color:var(--act);color:#fff}
+#dlg button.danger{border-color:#e53935;color:#e53935}
+#dlg button.danger.main{background:#e53935;color:#fff}
+</style></head><body><div id="l"></div><div id="dlg"><form></form></div><script>
 const send=m=>window.ipc.postMessage(m);
 window.render=function(list){
   const l=document.getElementById('l');l.innerHTML='';
@@ -235,13 +253,29 @@ window.render=function(list){
   const p=document.createElement('div');p.className='a add';p.textContent='+';p.title='Add account ('+(window.MOD||'⌘')+'N)';
   p.onclick=()=>send('add');l.appendChild(p);
 };
-// Windows: rename/remove with the page's own dialogs (macOS uses native dialogs instead).
+// Windows: rename/remove dialog drawn in this page; the app widens the page to the whole
+// window while it's open (macOS uses native dialogs instead).
+const dlg=document.getElementById('dlg'),form=dlg.querySelector('form');
+function closeDlg(msg){dlg.className='';form.innerHTML='';if(msg)send(msg);send('dialog:close');}
+function el(tag,props,kids){const e=Object.assign(document.createElement(tag),props||{});(kids||[]).forEach(k=>e.appendChild(k));return e;}
 window.editAccount=function(id,name){
-  const n=prompt('Account name (clear it and press OK to remove this account):',name);
-  if(n===null)return;
-  if(n.trim()===''){ if(confirm('Remove "'+name+'"? Its WhatsApp login and local data will be deleted.'))send('remove:'+id); }
-  else send('rename:'+id+':'+n.trim());
+  form.innerHTML='';
+  const input=el('input',{value:name,maxLength:60});
+  const save=el('button',{type:'submit',className:'main',textContent:'Save'});
+  const cancel=el('button',{type:'button',textContent:'Cancel',onclick:()=>closeDlg()});
+  const remove=el('button',{type:'button',className:'danger left',textContent:'Remove…',onclick:()=>{
+    form.innerHTML='';
+    form.append(el('h2',{textContent:'Remove "'+name+'"?'}),
+      el('p',{textContent:'Its WhatsApp login and local data will be deleted.'}),
+      el('div',{className:'row'},[el('button',{type:'button',textContent:'Cancel',onclick:()=>closeDlg()}),
+        el('button',{type:'button',className:'danger main',textContent:'Remove',onclick:()=>closeDlg('remove:'+id)})]));
+  }});
+  form.append(el('h2',{textContent:'Account name'}),input,el('div',{className:'row'},[remove,cancel,save]));
+  form.onsubmit=e=>{e.preventDefault();const n=input.value.trim();closeDlg(n&&n!==name?'rename:'+id+':'+n:null);};
+  dlg.className='open';input.focus();input.select();
 };
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&dlg.className)closeDlg();});
+dlg.addEventListener('mousedown',e=>{if(e.target===dlg)closeDlg();});
 send('ready');
 </script></body></html>"#;
 
@@ -255,6 +289,8 @@ struct App {
     sleep_item: CheckMenuItem,
     /// When the window last lost focus (None while it's in front).
     away_since: Option<Instant>,
+    /// Windows: the sidebar is widened over the whole window while its edit dialog is open.
+    dialog_open: bool,
 }
 
 impl App {
@@ -388,9 +424,36 @@ impl App {
         self.slots.iter().position(|s| s.acc.id == id)
     }
 
-    fn edit(&self, id: &str) {
+    #[cfg(target_os = "macos")]
+    fn edit(&mut self, id: &str) {
         let Some(i) = self.index_of(id) else { return };
-        platform::edit_dialog(&self.sidebar, &self.proxy, id, &self.slots[i].acc.name);
+        platform::edit_dialog(&self.proxy, id, &self.slots[i].acc.name);
+    }
+
+    /// The dialog is HTML in the sidebar page, so the sidebar covers the window while it's open.
+    #[cfg(windows)]
+    fn edit(&mut self, id: &str) {
+        let Some(i) = self.index_of(id) else { return };
+        self.dialog_open = true;
+        if let Some(v) = &self.slots[self.active].view {
+            let _ = v.set_visible(false);
+        }
+        self.layout();
+        let args = serde_json::json!([id, self.slots[i].acc.name]);
+        let _ = self.sidebar.evaluate_script(&format!("window.editAccount(...{args})"));
+        let _ = self.sidebar.focus();
+    }
+
+    fn close_dialog(&mut self) {
+        if !self.dialog_open {
+            return;
+        }
+        self.dialog_open = false;
+        self.layout();
+        if let Some(v) = self.slots.get(self.active).and_then(|s| s.view.as_ref()) {
+            let _ = v.set_visible(true);
+            let _ = v.focus();
+        }
     }
 
     fn remove(&mut self, id: &str) {
@@ -412,7 +475,8 @@ impl App {
     }
 
     fn layout(&self) {
-        let _ = self.sidebar.set_bounds(sidebar_bounds(&self.window));
+        let sidebar = if self.dialog_open { full_bounds(&self.window) } else { sidebar_bounds(&self.window) };
+        let _ = self.sidebar.set_bounds(sidebar);
         let b = wa_bounds(&self.window);
         for v in self.slots.iter().filter_map(|s| s.view.as_ref()) {
             let _ = v.set_bounds(b);
@@ -529,7 +593,7 @@ fn main() {
     platform::attach_menu(&menus.bar, &window);
 
     let sp = proxy.clone();
-    let sidebar = WebViewBuilder::new()
+    let sidebar = platform::sidebar_builder(WebViewBuilder::new())
         .with_initialization_script(platform::SIDEBAR_INIT)
         .with_html(SIDEBAR_HTML)
         .with_bounds(sidebar_bounds(&window))
@@ -570,7 +634,7 @@ fn main() {
     }
 
     let Menus { bar: _bar, add: m_add, reload: m_reload, edit: m_edit, sleep: m_sleep, switch: m_switch, quit: m_quit } = menus;
-    let mut app = App { window, sidebar, slots, active: 0, proxy, ctx, sleep_item: m_sleep.clone(), away_since: None };
+    let mut app = App { window, sidebar, slots, active: 0, proxy, ctx, sleep_item: m_sleep.clone(), away_since: None, dialog_open: false };
     save_accounts(&app.slots);
     let start = env_num("MWA_START").unwrap_or(0) as usize;
     app.select(if start < app.slots.len() { start } else { 0 });
@@ -603,7 +667,10 @@ fn main() {
                             let _ = app.proxy.send_event(UserEvent::Rename(id.into(), name.into()));
                         }
                     } else if let Some(id) = msg.strip_prefix("remove:") {
+                        app.close_dialog();
                         app.remove(id);
+                    } else if msg == "dialog:close" {
+                        app.close_dialog();
                     }
                 }
                 UserEvent::Menu(e) => {

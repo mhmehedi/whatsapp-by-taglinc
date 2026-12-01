@@ -49,6 +49,10 @@ pub fn before_start(_dir: &Path) {}
 
 pub fn hook_menu_keys(_b: &mut EventLoopBuilder<UserEvent>, _menu: &Menu) {}
 
+pub fn sidebar_builder(b: WebViewBuilder<'_>) -> WebViewBuilder<'_> {
+    b
+}
+
 pub fn window_extras(b: WindowBuilder) -> WindowBuilder {
     b
 }
@@ -93,7 +97,7 @@ pub fn notify(account: &str, title: &str, body: &str) {
     });
 }
 
-pub fn edit_dialog(_sidebar: &WebView, proxy: &EventLoopProxy<UserEvent>, id: &str, name: &str) {
+pub fn edit_dialog(proxy: &EventLoopProxy<UserEvent>, id: &str, name: &str) {
     let (id, name, proxy) = (id.to_string(), name.to_string(), proxy.clone());
     // Dialogs run in a thread so the UI stays responsive.
     std::thread::spawn(move || {

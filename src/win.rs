@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use tao::{
-    event_loop::{EventLoopBuilder, EventLoopProxy},
+    event_loop::EventLoopBuilder,
     platform::windows::{EventLoopBuilderExtWindows, IconExtWindows, WindowExtWindows},
     window::{Icon, Window, WindowBuilder},
 };
@@ -112,6 +112,11 @@ pub fn hook_menu_keys(b: &mut EventLoopBuilder<UserEvent>, menu: &Menu) {
     });
 }
 
+/// The sidebar is app UI, not a web page: no browser right-click menu or browser shortcuts.
+pub fn sidebar_builder(b: WebViewBuilder<'_>) -> WebViewBuilder<'_> {
+    b.with_default_context_menus(false).with_browser_accelerator_keys(false)
+}
+
 pub fn window_extras(b: WindowBuilder) -> WindowBuilder {
     b.with_window_icon(Icon::from_resource(1, None).ok())
 }
@@ -169,11 +174,6 @@ pub fn notify(account: &str, title: &str, body: &str) {
             .text2(&body)
             .show();
     });
-}
-
-pub fn edit_dialog(sidebar: &WebView, _proxy: &EventLoopProxy<UserEvent>, id: &str, name: &str) {
-    let args = serde_json::json!([id, name]);
-    let _ = sidebar.evaluate_script(&format!("window.editAccount(...{args})"));
 }
 
 pub fn close_page(_view: &WebView) {
