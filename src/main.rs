@@ -14,7 +14,7 @@ mod platform;
 
 use muda::{
     accelerator::{Accelerator, Code},
-    CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu,
+    Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -34,8 +34,8 @@ const SIDEBAR_W: f64 = 64.0;
 const APP_NAME: &str = "Whatsapp by TagLinc";
 const WA_URL: &str = "https://web.whatsapp.com/";
 
-// Memory saving. WhatsApp Web keeps growing while it runs (chats, media); a reload brings an
-// account back to ~350 MB. Accounts marked "sleep" are closed entirely after a while unused.
+// Memory saving (macOS). WhatsApp Web keeps growing while it runs (chats, media); a reload of
+// a background account brings it back down.
 const RELOAD_ABOVE_MB: u64 = 700;
 // Some accounts (big chat histories) need 1 GB+ right after loading; only reload when an
 // account has grown this much past its own fresh-load size, so a reload actually helps.
@@ -43,10 +43,9 @@ const RELOAD_GROWTH_MB: u64 = 400;
 const SETTLE: Duration = Duration::from_secs(2 * 60);
 const MIN_RELOAD_GAP: Duration = Duration::from_secs(15 * 60);
 const IDLE_BEFORE_RELOAD_ACTIVE: Duration = Duration::from_secs(10 * 60);
-const SLEEP_AFTER: Duration = Duration::from_secs(15 * 60);
 const CHECK_EVERY: Duration = Duration::from_secs(60);
 
-/// Test overrides: MWA_RELOAD_MB, MWA_RELOAD_GROWTH_MB, MWA_RELOAD_GAP_SECS, MWA_SLEEP_SECS, MWA_TICK_SECS, MWA_START.
+/// Test overrides: MWA_RELOAD_MB, MWA_RELOAD_GROWTH_MB, MWA_RELOAD_GAP_SECS, MWA_TICK_SECS, MWA_START.
 fn env_num(key: &str) -> Option<u64> {
     std::env::var(key).ok()?.parse().ok()
 }
@@ -55,10 +54,6 @@ fn env_num(key: &str) -> Option<u64> {
 struct Account {
     id: String, // 32 hex chars = 16-byte data store identifier
     name: String,
-    /// Close this account's WhatsApp when it hasn't been used for a while (saves memory,
-    /// but it gets no notifications while asleep).
-    #[serde(default)]
-    sleep: bool,
 }
 
 #[derive(Debug)]
@@ -75,18 +70,16 @@ enum UserEvent {
 
 struct Slot {
     acc: Account,
-    view: Option<WebView>, // None while asleep
+    view: WebView,
     unread: u32,
-    last_used: Instant,
     last_reload: Instant,
     /// Smallest memory use seen since the last (re)load, once the page settled.
     baseline_mb: Option<u64>,
 }
 
 impl Slot {
-    fn new(acc: Account, view: Option<WebView>) -> Self {
-        let now = Instant::now();
-        Slot { acc, view, unread: 0, last_used: now, last_reload: now, baseline_mb: None }
+    fn new(acc: Account, view: WebView) -> Self {
+        Slot { acc, view, unread: 0, last_reload: Instant::now(), baseline_mb: None }
     }
 }
 
@@ -225,7 +218,6 @@ html,body{margin:0;height:100%;background:var(--bg);font:600 15px -apple-system,
 .a.on{border-color:var(--act)}
 .a .b{position:absolute;top:-6px;right:-6px;min-width:18px;height:18px;padding:0 4px;box-sizing:border-box;border-radius:9px;background:#e53935;color:#fff;font-size:11px;display:flex;align-items:center;justify-content:center}
 .add{color:var(--act);font-size:26px;font-weight:400}
-.a.z{opacity:.45}.a.z:after{content:'z';position:absolute;right:3px;bottom:0;font-size:10px;opacity:.8}
 #l{width:64px;box-sizing:border-box}
 #dlg{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;align-items:center;justify-content:center;font-weight:400}
 #dlg.open{display:flex}
@@ -243,8 +235,8 @@ html,body{margin:0;height:100%;background:var(--bg);font:600 15px -apple-system,
 const send=m=>window.ipc.postMessage(m);
 window.render=function(list){
   const l=document.getElementById('l');l.innerHTML='';
-  list.forEach((a,i)=>{const d=document.createElement('div');d.className='a'+(a.active?' on':'')+(a.asleep?' z':'');
-    d.title=a.name+'  ('+(window.MOD||'⌘')+(i+1)+')'+(a.asleep?'  — asleep, click to open':'')+'  — right-click to rename/remove';
+  list.forEach((a,i)=>{const d=document.createElement('div');d.className='a'+(a.active?' on':'');
+    d.title=a.name+'  ('+(window.MOD||'⌘')+(i+1)+')  — right-click to rename/remove';
     d.textContent=(a.name.trim()[0]||'?').toUpperCase();
     if(a.unread>0){const b=document.createElement('span');b.className='b';b.textContent=a.unread>99?'99+':a.unread;d.appendChild(b);}
     d.onclick=()=>send('select:'+a.id);
@@ -286,7 +278,6 @@ struct App {
     active: usize,
     proxy: EventLoopProxy<UserEvent>,
     ctx: WebContext,
-    sleep_item: CheckMenuItem,
     /// When the window last lost focus (None while it's in front).
     away_since: Option<Instant>,
     /// Windows: the sidebar is widened over the whole window while its edit dialog is open.
@@ -301,7 +292,7 @@ impl App {
             .enumerate()
             .map(|(i, s)| {
                 serde_json::json!({"id": s.acc.id, "name": s.acc.name, "unread": s.unread,
-                                   "active": i == self.active, "asleep": s.view.is_none()})
+                                   "active": i == self.active})
             })
             .collect();
         let _ = self.sidebar.evaluate_script(&format!(
@@ -321,72 +312,24 @@ impl App {
         if idx >= self.slots.len() {
             return;
         }
-        if let Some(prev) = self.slots.get_mut(self.active) {
-            prev.last_used = Instant::now();
-        }
         self.active = idx;
-        self.wake(idx);
         for (i, s) in self.slots.iter().enumerate() {
-            if let Some(v) = &s.view {
-                let _ = v.set_visible(i == idx);
-            }
+            let _ = s.view.set_visible(i == idx);
         }
-        if let Some(v) = &self.slots[idx].view {
-            let _ = v.focus();
-        }
-        self.slots[idx].last_used = Instant::now();
-        self.sync_sleep_check();
+        let _ = self.slots[idx].view.focus();
         self.refresh_sidebar();
     }
 
-    fn wake(&mut self, i: usize) {
-        if self.slots[i].view.is_none() {
-            if std::env::var_os("MWA_DEBUG").is_some() {
-                eprintln!("MWA_DEBUG: wake {} (active {})", self.slots[i].acc.name, self.active);
-            }
-            let view = build_wa_view(&self.window, &mut self.ctx, &self.slots[i].acc, &self.proxy);
-            let s = &mut self.slots[i];
-            s.view = Some(view);
-            s.last_reload = Instant::now();
-            s.baseline_mb = None;
-        }
-    }
-
-    fn sync_sleep_check(&self) {
-        let on = self.slots.get(self.active).is_some_and(|s| s.acc.sleep);
-        self.sleep_item.set_checked(on);
-    }
-
-    fn toggle_sleep(&mut self) {
-        let Some(s) = self.slots.get_mut(self.active) else { return };
-        s.acc.sleep = !s.acc.sleep;
-        save_accounts(&self.slots);
-        self.sync_sleep_check();
-    }
-
-    /// Runs every minute: put idle "sleep" accounts to sleep, reload accounts that grew too big.
+    /// Runs every minute: reload background accounts that grew too big (macOS).
     fn tick(&mut self) {
         let debug = std::env::var_os("MWA_DEBUG").is_some();
         let limit = env_num("MWA_RELOAD_MB").unwrap_or(RELOAD_ABOVE_MB);
-        let sleep_after = env_num("MWA_SLEEP_SECS").map(Duration::from_secs).unwrap_or(SLEEP_AFTER);
         let growth = env_num("MWA_RELOAD_GROWTH_MB").unwrap_or(RELOAD_GROWTH_MB);
         let gap = env_num("MWA_RELOAD_GAP_SECS").map(Duration::from_secs).unwrap_or(MIN_RELOAD_GAP);
         let away = self.away_since.is_some_and(|t| t.elapsed() >= IDLE_BEFORE_RELOAD_ACTIVE);
-        let mut changed = false;
         for (i, s) in self.slots.iter_mut().enumerate() {
-            let Some(view) = &s.view else { continue };
+            let view = &s.view;
             let active = i == self.active;
-            if !active && s.acc.sleep && s.last_used.elapsed() >= sleep_after {
-                if debug {
-                    eprintln!("MWA_DEBUG: sleep {}", s.acc.name);
-                }
-                if let Some(v) = s.view.take() {
-                    platform::close_page(&v);
-                }
-                s.unread = 0;
-                changed = true;
-                continue;
-            }
             let mb = platform::footprint_mb(view);
             if debug {
                 eprintln!("MWA_DEBUG: {} uses {:?} MB (baseline {:?})", s.acc.name, mb, s.baseline_mb);
@@ -407,15 +350,12 @@ impl App {
                 s.baseline_mb = None;
             }
         }
-        if changed {
-            self.refresh_sidebar();
-        }
     }
 
     fn add(&mut self) {
-        let acc = Account { id: new_id(), name: format!("Account {}", self.slots.len() + 1), sleep: false };
+        let acc = Account { id: new_id(), name: format!("Account {}", self.slots.len() + 1) };
         let view = build_wa_view(&self.window, &mut self.ctx, &acc, &self.proxy);
-        self.slots.push(Slot::new(acc, Some(view)));
+        self.slots.push(Slot::new(acc, view));
         save_accounts(&self.slots);
         self.select(self.slots.len() - 1);
     }
@@ -435,9 +375,7 @@ impl App {
     fn edit(&mut self, id: &str) {
         let Some(i) = self.index_of(id) else { return };
         self.dialog_open = true;
-        if let Some(v) = &self.slots[self.active].view {
-            let _ = v.set_visible(false);
-        }
+        let _ = self.slots[self.active].view.set_visible(false);
         self.layout();
         let args = serde_json::json!([id, self.slots[i].acc.name]);
         let _ = self.sidebar.evaluate_script(&format!("window.editAccount(...{args})"));
@@ -450,18 +388,16 @@ impl App {
         }
         self.dialog_open = false;
         self.layout();
-        if let Some(v) = self.slots.get(self.active).and_then(|s| s.view.as_ref()) {
-            let _ = v.set_visible(true);
-            let _ = v.focus();
+        if let Some(s) = self.slots.get(self.active) {
+            let _ = s.view.set_visible(true);
+            let _ = s.view.focus();
         }
     }
 
     fn remove(&mut self, id: &str) {
         let Some(i) = self.index_of(id) else { return };
         let slot = self.slots.remove(i);
-        if let Some(v) = &slot.view {
-            platform::close_page(v);
-        }
+        platform::close_page(&slot.view);
         drop(slot.view); // must drop before removing the account's data
         platform::remove_account_data(&data_dir(), &slot.acc.id);
         save_accounts(&self.slots);
@@ -478,8 +414,8 @@ impl App {
         let sidebar = if self.dialog_open { full_bounds(&self.window) } else { sidebar_bounds(&self.window) };
         let _ = self.sidebar.set_bounds(sidebar);
         let b = wa_bounds(&self.window);
-        for v in self.slots.iter().filter_map(|s| s.view.as_ref()) {
-            let _ = v.set_bounds(b);
+        for s in &self.slots {
+            let _ = s.view.set_bounds(b);
         }
     }
 }
@@ -489,7 +425,6 @@ struct Menus {
     add: MenuItem,
     reload: MenuItem,
     edit: MenuItem,
-    sleep: CheckMenuItem,
     switch: Vec<MenuItem>,
     quit: MenuItem,
 }
@@ -500,7 +435,6 @@ fn build_menu() -> Menus {
     let add = MenuItem::new("New Account", true, Some(Accelerator::new(cmd, Code::KeyN)));
     let reload = MenuItem::new("Reload", true, Some(Accelerator::new(cmd, Code::KeyR)));
     let edit = MenuItem::new("Rename / Remove…", true, None);
-    let sleep = CheckMenuItem::new("Sleep When Not Used (saves memory, no notifications)", true, false, None);
     let quit = MenuItem::new("Exit", true, None);
     let digits = [
         Code::Digit1, Code::Digit2, Code::Digit3, Code::Digit4, Code::Digit5,
@@ -512,7 +446,7 @@ fn build_menu() -> Menus {
         .map(|(i, c)| MenuItem::new(format!("Account {}", i + 1), true, Some(Accelerator::new(cmd, *c))))
         .collect();
     let acc_m = Submenu::new("Account", true);
-    let _ = acc_m.append_items(&[&add, &reload, &edit, &sleep, &PredefinedMenuItem::separator()]);
+    let _ = acc_m.append_items(&[&add, &reload, &edit, &PredefinedMenuItem::separator()]);
     for s in &switch {
         let _ = acc_m.append(s);
     }
@@ -548,7 +482,7 @@ fn build_menu() -> Menus {
         let _ = acc_m.append_items(&[&PredefinedMenuItem::separator(), &quit]);
         let _ = bar.append(&acc_m);
     }
-    Menus { bar, add, reload, edit, sleep, switch, quit }
+    Menus { bar, add, reload, edit, switch, quit }
 }
 
 fn main() {
@@ -610,14 +544,12 @@ fn main() {
 
     let mut accounts = load_accounts();
     if accounts.is_empty() {
-        accounts.push(Account { id: new_id(), name: "Account 1".into(), sleep: false });
+        accounts.push(Account { id: new_id(), name: "Account 1".into() });
     }
-    // "Sleep" accounts start asleep (except the first, which is shown) and wake on click.
     let slots: Vec<Slot> = accounts
         .into_iter()
-        .enumerate()
-        .map(|(i, acc)| {
-            let view = (i == 0 || !acc.sleep).then(|| build_wa_view(&window, &mut ctx, &acc, &proxy));
+        .map(|acc| {
+            let view = build_wa_view(&window, &mut ctx, &acc, &proxy);
             Slot::new(acc, view)
         })
         .collect();
@@ -633,8 +565,8 @@ fn main() {
         });
     }
 
-    let Menus { bar: _bar, add: m_add, reload: m_reload, edit: m_edit, sleep: m_sleep, switch: m_switch, quit: m_quit } = menus;
-    let mut app = App { window, sidebar, slots, active: 0, proxy, ctx, sleep_item: m_sleep.clone(), away_since: None, dialog_open: false };
+    let Menus { bar: _bar, add: m_add, reload: m_reload, edit: m_edit, switch: m_switch, quit: m_quit } = menus;
+    let mut app = App { window, sidebar, slots, active: 0, proxy, ctx, away_since: None, dialog_open: false };
     save_accounts(&app.slots);
     let start = env_num("MWA_START").unwrap_or(0) as usize;
     app.select(if start < app.slots.len() { start } else { 0 });
@@ -680,14 +612,10 @@ fn main() {
                         app.add();
                     } else if e.id == *m_reload.id() {
                         if let Some(s) = app.slots.get_mut(app.active) {
-                            if let Some(v) = &s.view {
-                                let _ = v.load_url(&wa_url());
-                            }
+                            let _ = s.view.load_url(&wa_url());
                             s.last_reload = Instant::now();
                             s.baseline_mb = None;
                         }
-                    } else if e.id == *m_sleep.id() {
-                        app.toggle_sleep();
                     } else if e.id == *m_edit.id() {
                         if let Some(s) = app.slots.get(app.active) {
                             app.edit(&s.acc.id.clone());
